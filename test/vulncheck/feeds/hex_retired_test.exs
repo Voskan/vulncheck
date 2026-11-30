@@ -298,13 +298,13 @@ defmodule VulnCheck.Feeds.HexRetiredTest do
 
     ws1 = workspace([package("pkg_a", "1.0.0")])
 
+    transient_opts = [
+      hex_api_url: transient_server.url <> "/hex",
+      http_opts: [retries: 2, retry_delay_ms: 1, max_retry_delay_ms: 10]
+    ]
+
     assert {[%Advisory{package: "pkg_a"}], []} =
-             HexRetired.advisories(
-               ws1,
-               config(),
-               hex_api_url: transient_server.url <> "/hex",
-               http_opts: [retries: 2, retry_delay_ms: 1, max_retry_delay_ms: 10]
-             )
+             HexRetired.advisories(ws1, config(), transient_opts)
 
     # Sustained 429 across 8 packages trips the circuit breaker and coalesces warnings
     sustained_server =
@@ -312,14 +312,13 @@ defmodule VulnCheck.Feeds.HexRetiredTest do
 
     pkgs = for i <- 1..8, do: package("pkg_#{i}", "1.0.0")
 
-    {advisories, warnings} =
-      HexRetired.advisories(
-        workspace(pkgs),
-        config(),
-        hex_api_url: sustained_server.url <> "/hex",
-        max_concurrency: 2,
-        http_opts: [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5]
-      )
+    sustained_opts = [
+      hex_api_url: sustained_server.url <> "/hex",
+      max_concurrency: 2,
+      http_opts: [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5]
+    ]
+
+    {advisories, warnings} = HexRetired.advisories(workspace(pkgs), config(), sustained_opts)
 
     assert advisories == []
     assert [warning] = warnings
@@ -347,13 +346,12 @@ defmodule VulnCheck.Feeds.HexRetiredTest do
     # Expired cache + 429 falls back cleanly to stale cache with no warning
     server_429 = VulnCheck.Test.HTTPServer.start!(fn _ -> {429, [], "rate limited"} end)
 
-    assert {[%Advisory{package: "plug_crypto"}], []} =
-             HexRetired.advisories(
-               ws,
-               cfg,
-               hex_api_url: server_429.url <> "/hex",
-               ttl: 0,
-               http_opts: [retries: 0, max_retry_delay_ms: 5]
-             )
+    stale_opts = [
+      hex_api_url: server_429.url <> "/hex",
+      ttl: 0,
+      http_opts: [retries: 0, max_retry_delay_ms: 5]
+    ]
+
+    assert {[%Advisory{package: "plug_crypto"}], []} = HexRetired.advisories(ws, cfg, stale_opts)
   end
 end

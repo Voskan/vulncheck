@@ -964,7 +964,11 @@ defmodule VulnCheck.Beam.AbstractWalker do
         acc
 
       {:map_field_assoc, _, {:atom, _, :plug}, {:atom, p_anno, p_mod}} = assoc, acc ->
-        acc = if elixir_alias?(p_mod), do: add_activation_ref(acc, ctx, p_mod, p_anno), else: acc
+        acc =
+          if elixir_alias?(p_mod),
+            do: add_activation_ref(acc, ctx, p_mod, p_anno),
+            else: acc
+
         walk(assoc, ctx, acc)
 
       {:map_field_assoc, _, {:atom, _, :phoenix_live_view}, lv_expr} = assoc, acc ->
@@ -1057,11 +1061,13 @@ defmodule VulnCheck.Beam.AbstractWalker do
     end
   end
 
-  defp extract_supervisor_return(facts, ctx, {:case, _, _, clauses}, seen, depth),
-    do: extract_branch_returns(facts, ctx, clauses, seen, depth + 1, &extract_supervisor_return/5)
+  defp extract_supervisor_return(facts, ctx, {:case, _, _, clauses}, seen, depth) do
+    extract_branch_returns(facts, ctx, clauses, seen, depth + 1, &extract_supervisor_return/5)
+  end
 
-  defp extract_supervisor_return(facts, ctx, {:if, _, clauses}, seen, depth),
-    do: extract_branch_returns(facts, ctx, clauses, seen, depth + 1, &extract_supervisor_return/5)
+  defp extract_supervisor_return(facts, ctx, {:if, _, clauses}, seen, depth) do
+    extract_branch_returns(facts, ctx, clauses, seen, depth + 1, &extract_supervisor_return/5)
+  end
 
   defp extract_supervisor_return(facts, ctx, {:block, _, exprs}, seen, depth) do
     case List.last(exprs) do
@@ -1141,7 +1147,10 @@ defmodule VulnCheck.Beam.AbstractWalker do
     end
   end
 
-  defp extract_child_spec_activations(facts, _ctx, _expr, _seen, depth) when depth > 10, do: facts
+  defp extract_child_spec_activations(facts, _ctx, _expr, _seen, depth) when depth > 10 do
+    facts
+  end
+
   defp extract_child_spec_activations(facts, _ctx, {nil, _}, _seen, _depth), do: facts
 
   defp extract_child_spec_activations(facts, ctx, {:cons, _, head, tail}, seen, depth) do

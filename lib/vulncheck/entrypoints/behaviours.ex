@@ -179,7 +179,7 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     configured_set = MapSet.new(configured)
     config_dynamic? = Keyword.get(opts, :config_dynamic, false)
 
-    {protocol_edges, protocol_resolved, protocol_resolved_calls, suppressed_edges, protocol_state} =
+    {protocol_edges, protocol_resolved, proto_resolved_calls, suppressed_edges, protocol_state} =
       protocols(sorted, exports, reachable, configured_set, config_dynamic?, parser_resolved)
 
     resolved = Map.merge(parser_resolved, protocol_resolved)
@@ -196,7 +196,7 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     preliminary_resolved_calls =
       dispatch
       |> MapSet.new(&elem(&1, 0))
-      |> MapSet.union(protocol_resolved_calls)
+      |> MapSet.union(proto_resolved_calls)
 
     {controller_edges, controller_resolved_calls, controller_state} =
       phoenix_controllers(
@@ -755,7 +755,11 @@ defmodule VulnCheck.Entrypoints.Behaviours do
               )
 
             lkp =
-              if target_type, do: Map.put(lkp, {protocol, target_type}, summary.module), else: lkp
+              if target_type do
+                Map.put(lkp, {protocol, target_type}, summary.module)
+              else
+                lkp
+              end
 
             {by_p, lkp}
 
@@ -793,7 +797,8 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     fanout_edges =
       for {protocol, impl_modules} <- Enum.sort(active_impls),
           impl_modules != [],
-          {function, arity} <- protocol_functions(protocol, impl_modules, loaded_protocols, exports),
+          funs = protocol_functions(protocol, impl_modules, loaded_protocols, exports),
+          {function, arity} <- funs,
           impl <- impl_modules,
           MapSet.member?(Map.get(exports, impl, MapSet.new()), {function, arity}) do
         %CallEdge{
@@ -871,26 +876,14 @@ defmodule VulnCheck.Entrypoints.Behaviours do
 
     struct_escape? =
       config_dynamic? or
-        Enum.any?(sorted, fn %ModuleSummary{
-                               module: mod,
-                               has_debug_info: has_debug,
-                               edges: edges,
-                               init_literals: lits
-                             } ->
-          (not has_debug and MapSet.member?(reachable_mods, mod)) or
-            (not Map.has_key?(parser_resolved, mod) and not MapSet.member?(loaded_protocols, mod) and
-               Enum.any?(edges, fn %CallEdge{from: from, to: to} ->
-                 in_scope?.(from) and
-                   MapSet.member?(@protocol_struct_builders, {to.module, to.function, to.arity})
-               end)) or
-            Enum.any?(lits, fn
-              {caller, %MFA{module: "Elixir.Kernel", function: f, arity: a}, [:dynamic | _], _, _}
-              when f in ["struct", "struct!"] and a in [1, 2] ->
-                in_scope?.(caller)
-
-              _ ->
-                false
-            end)
+        Enum.any?(sorted, fn summary ->
+          protocol_struct_escape_module?(
+            summary,
+            reachable_mods,
+            loaded_protocols,
+            parser_resolved,
+            in_scope?
+          )
         end)
 
     if struct_escape? do
@@ -922,6 +915,41 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     end
   end
 
+  defp protocol_struct_escape_module?(
+         %ModuleSummary{
+           module: mod,
+           has_debug_info: has_debug,
+           edges: edges,
+           init_literals: lits
+         },
+         reachable_mods,
+         loaded_protocols,
+         parser_resolved,
+         in_scope?
+       ) do
+    stripped? = not has_debug and MapSet.member?(reachable_mods, mod)
+
+    builder_call? =
+      not Map.has_key?(parser_resolved, mod) and
+        not MapSet.member?(loaded_protocols, mod) and
+        Enum.any?(edges, fn %CallEdge{from: from, to: to} ->
+          in_scope?.(from) and
+            MapSet.member?(@protocol_struct_builders, {to.module, to.function, to.arity})
+        end)
+
+    dynamic_struct? =
+      Enum.any?(lits, fn
+        {caller, %MFA{module: "Elixir.Kernel", function: f, arity: a}, [:dynamic | _], _, _}
+        when f in ["struct", "struct!"] and a in [1, 2] ->
+          in_scope?.(caller)
+
+        _ ->
+          false
+      end)
+
+    stripped? or builder_call? or dynamic_struct?
+  end
+
   defp struct_literal_target({:atom, mod}), do: [mod]
 
   defp struct_literal_target({:map, pairs}) do
@@ -933,7 +961,7 @@ defmodule VulnCheck.Entrypoints.Behaviours do
 
   defp struct_literal_target(_other), do: []
 
-  defp typed_protocol_edges(sorted, all_impls_by_protocol, impl_lookup, fallback_to_any, exports) do
+  defp typed_protocol_edges(sorted, impls_by_proto, impl_lookup, fallback_to_any, exports) do
     Enum.reduce(sorted, {[], MapSet.new(), MapSet.new()}, fn
       %ModuleSummary{typed_calls: calls, dynamic_dispatches: dcalls},
       {edges_acc, suppressed_acc, resolved_acc} ->
@@ -942,7 +970,7 @@ defmodule VulnCheck.Entrypoints.Behaviours do
            exhaustive?, file, line},
           {e_acc, s_acc, r_acc} ->
             cond do
-              Map.has_key?(all_impls_by_protocol, target_mod) and
+              Map.has_key?(impls_by_proto, target_mod) and
                   "#{fun}/#{arity}" not in @protocol_internal ->
                 new_edges =
                   for type <- types,
@@ -981,7 +1009,7 @@ defmodule VulnCheck.Entrypoints.Behaviours do
                 {new_edges ++ e_acc, s_acc, r_acc}
 
               target_mod == "Elixir.Enum" and MapSet.member?(@enum_reduce_functions, fun) and
-                  Map.has_key?(all_impls_by_protocol, "Elixir.Enumerable") ->
+                  Map.has_key?(impls_by_proto, "Elixir.Enumerable") ->
                 new_edges =
                   for type <- types,
                       impl_mod =

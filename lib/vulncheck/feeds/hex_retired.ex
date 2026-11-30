@@ -312,15 +312,17 @@ defmodule VulnCheck.Feeds.HexRetired do
   defp fetch(package, base, config, opts, pace_ctx) do
     name = hex_name(package)
 
+    pace_opts = [
+      __inner_client__: pace_ctx.client,
+      __pace_state__: pace_ctx.state,
+      __pace_t0__: pace_ctx.t0,
+      __pace_interval_ms__: pace_ctx.interval_ms
+    ]
+
     paced_http_opts =
       [timeout: 8_000, retries: 2, max_retry_delay_ms: 5_000]
       |> Keyword.merge(Keyword.get(opts, :http_opts, []))
-      |> Keyword.merge(
-        __inner_client__: pace_ctx.client,
-        __pace_state__: pace_ctx.state,
-        __pace_t0__: pace_ctx.t0,
-        __pace_interval_ms__: pace_ctx.interval_ms
-      )
+      |> Keyword.merge(pace_opts)
 
     cache_opts =
       opts

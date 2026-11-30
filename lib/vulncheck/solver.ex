@@ -511,8 +511,8 @@ defmodule VulnCheck.Solver do
       hops
       |> Enum.chunk_every(2, 1, :discard)
       |> Enum.find_value(fn
-        [%TraceHop{mfa: %MFA{} = proto}, %TraceHop{mfa: %MFA{} = impl, kind: :protocol_dispatch}] ->
-          {proto, impl}
+        [%TraceHop{mfa: %MFA{} = p}, %TraceHop{mfa: %MFA{} = i, kind: :protocol_dispatch}] ->
+          {p, i}
 
         _ ->
           nil

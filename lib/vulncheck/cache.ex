@@ -426,7 +426,10 @@ defmodule VulnCheck.Cache do
   end
 
   defp beam_root(%Config{} = config), do: beam_dir(config)
-  defp beam_root(opts) when is_list(opts), do: Path.join(dir(opts), "beam-v#{@beam_cache_version}")
+
+  defp beam_root(opts) when is_list(opts) do
+    Path.join(dir(opts), "beam-v#{@beam_cache_version}")
+  end
 
   # Reject compressed ETF payloads declaring an uncompressed size above the
   # cap before `:erlang.binary_to_term/2` inflates them in C heap.

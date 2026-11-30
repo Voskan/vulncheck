@@ -79,16 +79,9 @@ defmodule VulnCheck.HTTPTest do
       end)
 
     t0 = System.monotonic_time(:millisecond)
+    opts = [retries: 2, retry_delay_ms: 1, max_retry_delay_ms: 25, timeout: 5_000]
 
-    assert {:ok, %{status: 200, body: "recovered"}} =
-             HTTP.get(
-               server.url <> "/pkg",
-               [],
-               retries: 2,
-               retry_delay_ms: 1,
-               max_retry_delay_ms: 25,
-               timeout: 5_000
-             )
+    assert {:ok, %{status: 200, body: "recovered"}} = HTTP.get(server.url <> "/pkg", [], opts)
 
     elapsed = System.monotonic_time(:millisecond) - t0
     assert length(HTTPServer.requests(server)) == 3
@@ -98,16 +91,9 @@ defmodule VulnCheck.HTTPTest do
 
   test "returns 429 after exhausting retry budget" do
     server = HTTPServer.start!(fn _ -> {429, [{"retry-after", "10"}], "slow down"} end)
+    opts = [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5, timeout: 5_000]
 
-    assert {:ok, %{status: 429}} =
-             HTTP.get(
-               server.url <> "/pkg",
-               [],
-               retries: 1,
-               retry_delay_ms: 1,
-               max_retry_delay_ms: 5,
-               timeout: 5_000
-             )
+    assert {:ok, %{status: 429}} = HTTP.get(server.url <> "/pkg", [], opts)
 
     assert length(HTTPServer.requests(server)) == 2
   end

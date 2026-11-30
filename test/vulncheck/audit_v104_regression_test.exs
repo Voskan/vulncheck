@@ -214,10 +214,8 @@ defmodule VulnCheck.AuditV104RegressionTest do
         }
       }
 
-      adv =
-        advisory("ADV-FLOP-1", "flop",
-          affected_routines: [mfa("Elixir.FlopV104", "validate_and_run", 2)]
-        )
+      target = mfa("Elixir.FlopV104", "validate_and_run", 2)
+      adv = advisory("ADV-FLOP-1", "flop", affected_routines: [target])
 
       {[finding], graph, _index, modules, _warnings} = scan_workspace(ws, [adv])
 
@@ -322,10 +320,8 @@ defmodule VulnCheck.AuditV104RegressionTest do
         }
       }
 
-      adv =
-        advisory("ADV-FLOP-UNMOUNTED", "flop",
-          affected_routines: [mfa("Elixir.FlopUnmountedV104", "validate_and_run", 2)]
-        )
+      target = mfa("Elixir.FlopUnmountedV104", "validate_and_run", 2)
+      adv = advisory("ADV-FLOP-UNMOUNTED", "flop", affected_routines: [target])
 
       {[finding], _ep, _index, _modules, _warnings} = scan_workspace(ws, [adv])
       assert finding.verdict == :unreachable
@@ -406,10 +402,8 @@ defmodule VulnCheck.AuditV104RegressionTest do
         }
       }
 
-      adv =
-        advisory("ADV-FINCH-POOL", "finch",
-          affected_routines: [mfa("Elixir.FinchV104.Danger", "boom", 1)]
-        )
+      target = mfa("Elixir.FinchV104.Danger", "boom", 1)
+      adv = advisory("ADV-FINCH-POOL", "finch", affected_routines: [target])
 
       {[finding], graph, _index, modules, _warnings} = scan_workspace(ws, [adv])
 
@@ -563,10 +557,14 @@ defmodule VulnCheck.AuditV104RegressionTest do
     end
 
     defp db_adv do
-      advisory("CVE-2026-99999", "db_conn",
+      target = mfa("Elixir.DBConnV104.Danger", "vulnerable_query", 1)
+
+      adv_opts = [
         summary: "Protocol dispatch test advisory",
-        affected_routines: [mfa("Elixir.DBConnV104.Danger", "vulnerable_query", 1)]
-      )
+        affected_routines: [target]
+      ]
+
+      advisory("CVE-2026-99999", "db_conn", adv_opts)
     end
 
     test "uninstantiated struct defimpl is excluded when app only uses Finch stream" do
@@ -845,16 +843,15 @@ defmodule VulnCheck.AuditV104RegressionTest do
 
       ws_all = %{ws_seed | packages: Map.new([cached_pkg | uncached], &{&1.name, &1})}
 
-      {advisories, warnings} =
-        HexRetired.advisories(
-          ws_all,
-          cfg,
-          hex_api_url: limit_server.url <> "/hex",
-          ttl: 0,
-          max_concurrency: 2,
-          request_interval_ms: 10,
-          http_opts: [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5]
-        )
+      limit_opts = [
+        hex_api_url: limit_server.url <> "/hex",
+        ttl: 0,
+        max_concurrency: 2,
+        request_interval_ms: 10,
+        http_opts: [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5]
+      ]
+
+      {advisories, warnings} = HexRetired.advisories(ws_all, cfg, limit_opts)
 
       # Stale cached retirement still surfaced; all 6 uncached 429s coalesced into 1 warning
       assert [%Advisory{package: "cached_retired"}] = advisories
