@@ -13,7 +13,10 @@
     {"phoenix_bandit", "EEF-CVE-2026-113436", :reachable, :call_chain_proven},
     {"phoenix_bandit", "EEF-CVE-2026-115269", :reachable, :call_chain_proven},
     {"phoenix_bandit", "EEF-CVE-2026-39804", :reachable, :call_chain_proven},
-    {"phoenix_bandit", "EEF-CVE-2026-39805", :reachable, :call_chain_proven},
+    # Bandit.Pipeline calls Bandit.HTTPTransport.read_headers/1 via protocol dispatch;
+    # Bandit.HTTPTransport.Bandit.HTTP1.Socket.read_headers/1 is reached directly as an
+    # active Bandit daemon entrypoint.
+    {"phoenix_bandit", "EEF-CVE-2026-39805", :reachable, :daemon_call_chain},
     {"phoenix_bandit", "EEF-CVE-2026-39807", :reachable, :call_chain_proven},
     {"phoenix_bandit", "EEF-CVE-2026-42786", :reachable, :call_chain_proven},
     {"phoenix_bandit", "EEF-CVE-2026-42788", :reachable, :call_chain_proven},
@@ -115,7 +118,7 @@
     {"bandit_tesla_gateway", "EEF-CVE-2026-113436", :reachable, :call_chain_proven},
     {"bandit_tesla_gateway", "EEF-CVE-2026-115269", :reachable, :call_chain_proven},
     {"bandit_tesla_gateway", "EEF-CVE-2026-39804", :reachable, :call_chain_proven},
-    {"bandit_tesla_gateway", "EEF-CVE-2026-39805", :reachable, :call_chain_proven},
+    {"bandit_tesla_gateway", "EEF-CVE-2026-39805", :reachable, :daemon_call_chain},
     {"bandit_tesla_gateway", "EEF-CVE-2026-39807", :reachable, :call_chain_proven},
     {"bandit_tesla_gateway", "EEF-CVE-2026-42786", :reachable, :call_chain_proven},
     {"bandit_tesla_gateway", "EEF-CVE-2026-42788", :reachable, :call_chain_proven},

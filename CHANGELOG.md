@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-11-30
+
+### Fixed
+
+- Stop emitting proven `:supervisor_child` edges from module atoms used purely as data (e.g., `PromEx.plugins/0` returning `{Plugins.Phoenix, router: MyAppWeb.Router}` or `Finch.valid_opts_to_map/1` storing `Finch.HTTP2.Pool` in a map) (`AbstractWalker`, `Behaviours`, `#1`). Proven `:supervisor_child` edges are now scoped to true OTP supervision, child-spec, server-handler, Phoenix router/LiveView, and handler-switch activation sites (`activation_refs`), while full `module_refs` metadata stays intact for dynamic-dispatch soundness escapes and adapter detection.
+- Downgrade unresolved protocol fan-out edges to a dedicated non-proven `:protocol_dispatch` edge kind (`CallEdge.proven?/1 == false`), ensuring traces that rely on unresolved protocol dispatch classify consistently as `POTENTIALLY_REACHABLE` (`unresolved_dynamic_dispatch` with explicit protocol-dispatch details and warnings) rather than false `REACHABLE` across terminal, JSON, Markdown, SARIF, CycloneDX, OpenVEX, GitHub, GitLab, and `explain` outputs (`Behaviours`, `Solver`, `Types`, `#1`).
+- Narrow protocol implementation fan-out using struct liveness in the reachable closure (respecting sound escapes for dynamic term constructors such as `:erlang.binary_to_term/1,2`, `Code.eval_*`, `Module.concat/1,2`, dynamic `Kernel.struct/struct!`, dynamic configs, and stripped `.beam` files) and resolve statically typed protocol calls (including `Proto.fun(%Struct{}, ...)`, `Proto.impl_for!(%Struct{}).fun(...)`, and typed `Enum.*` calls) to proven `:dynamic_apply` edges (`AbstractWalker`, `Behaviours`, `Entrypoints`, `#1`).
+- Handle Hex.pm HTTP `429` rate limiting on retirement checks: treat `429` as transient in `VulnCheck.HTTP` honoring `Retry-After` and `X-RateLimit-Reset` headers (capped by `:max_retry_delay_ms`) with exponential backoff and jitter; allow stale cache fallback on `429` in `VulnCheck.Cache`; lower default `HexRetired` concurrency to `3`, pace uncached network requests with zero delay on fresh cache hits, add a per-run `429` circuit breaker, and coalesce rate-limit failures into a single summary warning (`HTTP`, `Cache`, `Feeds.HexRetired`, `#1`).
+- Bump the `.beam` summary cache schema to `beam-v5` (`walker-v6`) to store `activation_refs`, `typed_calls`, and `:protocol_dispatch` edges safely (`BeamCodec`, `Cache`, `Loader`).
+
 ## [1.0.3] - 2026-11-25
 
 ### Fixed
@@ -95,7 +105,8 @@ First stable release.
 - `mix vulncheck`, `mix vulncheck.init`, `mix vulncheck.explain` and `mix vulncheck.feeds`, a standalone escript, a composite GitHub Action (single-scan SARIF + `workflow_dispatch` release dry-run), pre-commit hooks (`vulncheck`), and a container image.
 - Reproducible benchmarks (including `umbrella` profile), validation harness (`docs/VALIDATION.md`), and atom-table guarantees: external data never creates atoms and warm scans never re-read unchanged `.beam` files.
 
-[Unreleased]: https://github.com/Voskan/vulncheck/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/Voskan/vulncheck/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/Voskan/vulncheck/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/Voskan/vulncheck/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/Voskan/vulncheck/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/Voskan/vulncheck/compare/v1.0.0...v1.0.1

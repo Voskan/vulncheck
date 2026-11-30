@@ -4,16 +4,18 @@ defmodule VulnCheck.Feeds.HexRetired do
   supply-chain hygiene problems in `mix.lock`.
 
   Package metadata is fetched from `https://hex.pm/api/packages/<name>`
-  through `VulnCheck.Cache` (ETag revalidation, offline support), eight
-  packages at a time. Retired releases become advisories with a
-  `VulnCheck.Types.Retirement` attached; `to_finding/2` turns them into
-  `:retired` findings.
+  through `VulnCheck.Cache` (ETag revalidation, offline support), three
+  packages at a time and paced to stay within Hex.pm's rate limits. Retired
+  releases become advisories with a `VulnCheck.Types.Retirement` attached;
+  `to_finding/2` turns them into `:retired` findings.
   """
 
   alias VulnCheck.{Cache, Config}
   alias VulnCheck.Types.{Advisory, Finding, Package, Retirement, Workspace}
 
   @default_api_url "https://hex.pm/api/packages"
+  @default_max_concurrency 3
+  @default_request_interval_ms 150
   @reasons %{
     "security" => :security,
     "invalid" => :invalid,
@@ -23,6 +25,62 @@ defmodule VulnCheck.Feeds.HexRetired do
   }
   @severity %{security: :high, invalid: :medium, deprecated: :low, renamed: :low, other: :low}
 
+  defmodule PacedClient do
+    @moduledoc false
+    @behaviour VulnCheck.HTTP
+
+    @impl true
+    def get(url, headers, opts) do
+      {inner, opts} = Keyword.pop!(opts, :__inner_client__)
+      {state, opts} = Keyword.pop!(opts, :__pace_state__)
+      {t0, opts} = Keyword.pop!(opts, :__pace_t0__)
+      {interval_ms, opts} = Keyword.pop!(opts, :__pace_interval_ms__)
+
+      if :atomics.get(state, 1) == 1 do
+        {:error, {:http_status, 429}}
+      else
+        pace(state, t0, interval_ms)
+
+        if :atomics.get(state, 1) == 1 do
+          {:error, {:http_status, 429}}
+        else
+          result = inner.get(url, headers, opts)
+
+          case result do
+            {:ok, %{status: 429}} -> :atomics.put(state, 1, 1)
+            {:error, {:http_status, 429}} -> :atomics.put(state, 1, 1)
+            _ -> :ok
+          end
+
+          result
+        end
+      end
+    end
+
+    defp pace(state, t0, interval_ms) when interval_ms > 0 do
+      reserve_slot(state, t0, interval_ms)
+    end
+
+    defp pace(_state, _t0, _interval_ms), do: :ok
+
+    defp reserve_slot(state, t0, interval_ms) do
+      now = max(System.monotonic_time(:millisecond) - t0, 0)
+      cur = :atomics.get(state, 2)
+      scheduled = max(now, cur)
+      next = scheduled + interval_ms
+
+      case :atomics.compare_exchange(state, 2, cur, next) do
+        :ok ->
+          wait = scheduled - now
+          if wait > 0, do: Process.sleep(wait)
+          :ok
+
+        _other ->
+          reserve_slot(state, t0, interval_ms)
+      end
+    end
+  end
+
   @doc "Default base URL of the Hex.pm packages API."
   @spec default_api_url() :: String.t()
   def default_api_url, do: @default_api_url
@@ -30,12 +88,27 @@ defmodule VulnCheck.Feeds.HexRetired do
   @doc """
   Returns one advisory per locked Hex release that is retired, plus warnings.
 
-  Options: `:hex_api_url`, `:http_client`, `:http_opts` and every other
-  option accepted by `VulnCheck.Cache.fetch/4`.
+  Options: `:hex_api_url`, `:http_client`, `:http_opts`, `:max_concurrency`,
+  `:request_interval_ms` and every other option accepted by
+  `VulnCheck.Cache.fetch/4`.
   """
   @spec advisories(Workspace.t(), Config.t(), keyword()) :: {[Advisory.t()], [String.t()]}
   def advisories(%Workspace{packages: packages}, %Config{} = config, opts \\ []) do
     base = opts |> Keyword.get(:hex_api_url, @default_api_url) |> String.trim_trailing("/")
+    max_concurrency = Keyword.get(opts, :max_concurrency, @default_max_concurrency)
+    inner_client = Keyword.get(opts, :http_client, VulnCheck.HTTP)
+
+    interval_ms =
+      Keyword.get_lazy(opts, :request_interval_ms, fn ->
+        default_interval_ms(inner_client, base)
+      end)
+
+    pace_ctx = %{
+      client: inner_client,
+      state: :atomics.new(2, signed: true),
+      t0: System.monotonic_time(:millisecond),
+      interval_ms: interval_ms
+    }
 
     candidates =
       packages
@@ -45,33 +118,52 @@ defmodule VulnCheck.Feeds.HexRetired do
       |> Enum.sort_by(& &1.name)
 
     candidates
-    |> Task.async_stream(&{&1, fetch(&1, base, config, opts)},
-      max_concurrency: 8,
-      timeout: 30_000,
+    |> Task.async_stream(&{&1, fetch(&1, base, config, opts, pace_ctx)},
+      max_concurrency: max_concurrency,
+      timeout: 35_000,
       on_timeout: :kill_task,
       ordered: true
     )
     |> Enum.zip(candidates)
-    |> Enum.reduce({[], [], 0}, fn
-      {{:ok, {package, {:ok, record}}}, _}, {advisories, warnings, offline} ->
+    |> Enum.reduce({[], [], 0, 0}, fn
+      {{:ok, {package, {:ok, record}}}, _}, {advisories, warnings, offline, rate_limited} ->
         case retirement(record, package.version) do
-          nil -> {advisories, warnings, offline}
-          retirement -> {[advisory(package, retirement) | advisories], warnings, offline}
+          nil ->
+            {advisories, warnings, offline, rate_limited}
+
+          retirement ->
+            {[advisory(package, retirement) | advisories], warnings, offline, rate_limited}
         end
 
       {{:ok, {_package, {:error, {:http_status, 404}}}}, _}, acc ->
         acc
 
-      {{:ok, {_package, {:error, :offline_cache_missing}}}, _}, {advisories, warnings, offline} ->
-        {advisories, warnings, offline + 1}
+      {{:ok, {_package, {:error, {:http_status, 429}}}}, _},
+      {advisories, warnings, offline, rate_limited} ->
+        {advisories, warnings, offline, rate_limited + 1}
 
-      {{:ok, {package, {:error, reason}}}, _}, {advisories, warnings, offline} ->
-        {advisories, [fetch_warning(package, reason) | warnings], offline}
+      {{:ok, {_package, {:error, :offline_cache_missing}}}, _},
+      {advisories, warnings, offline, rate_limited} ->
+        {advisories, warnings, offline + 1, rate_limited}
 
-      {{:exit, reason}, package}, {advisories, warnings, offline} ->
-        {advisories, [fetch_warning(package, reason) | warnings], offline}
+      {{:ok, {package, {:error, reason}}}, _}, {advisories, warnings, offline, rate_limited} ->
+        {advisories, [fetch_warning(package, reason) | warnings], offline, rate_limited}
+
+      {{:exit, reason}, package}, {advisories, warnings, offline, rate_limited} ->
+        {advisories, [fetch_warning(package, reason) | warnings], offline, rate_limited}
     end)
-    |> then(fn {advisories, warnings, offline} ->
+    |> then(fn {advisories, warnings, offline, rate_limited} ->
+      warnings =
+        if rate_limited > 0 do
+          [
+            "Hex.pm rate-limited (HTTP 429) retirement checks for #{rate_limited} package(s); " <>
+              "retry later or run with --offline using cached metadata"
+            | warnings
+          ]
+        else
+          warnings
+        end
+
       warnings =
         if offline > 0,
           do: [
@@ -217,16 +309,24 @@ defmodule VulnCheck.Feeds.HexRetired do
 
   defp hygiene_warning(_package), do: []
 
-  defp fetch(package, base, config, opts) do
+  defp fetch(package, base, config, opts, pace_ctx) do
     name = hex_name(package)
+
+    paced_http_opts =
+      [timeout: 8_000, retries: 2, max_retry_delay_ms: 5_000]
+      |> Keyword.merge(Keyword.get(opts, :http_opts, []))
+      |> Keyword.merge(
+        __inner_client__: pace_ctx.client,
+        __pace_state__: pace_ctx.state,
+        __pace_t0__: pace_ctx.t0,
+        __pace_interval_ms__: pace_ctx.interval_ms
+      )
 
     cache_opts =
       opts
-      |> Keyword.take([:http_client, :offline, :ttl, :force])
-      |> Keyword.put(
-        :http_opts,
-        Keyword.merge([timeout: 8_000, retries: 1], Keyword.get(opts, :http_opts, []))
-      )
+      |> Keyword.take([:offline, :ttl, :force])
+      |> Keyword.put(:http_client, PacedClient)
+      |> Keyword.put(:http_opts, paced_http_opts)
 
     with {:ok, record, _status, _meta} <-
            Cache.fetch_validated(
@@ -237,6 +337,34 @@ defmodule VulnCheck.Feeds.HexRetired do
              &validate_record(&1, name)
            ) do
       {:ok, record}
+    end
+  end
+
+  defp default_interval_ms(VulnCheck.HTTP, base) do
+    if loopback_url?(base), do: 0, else: @default_request_interval_ms
+  end
+
+  defp default_interval_ms(_client, _base), do: 0
+
+  defp loopback_url?(url) when is_binary(url) do
+    case URI.parse(url) do
+      %URI{host: host} when is_binary(host) ->
+        normalized =
+          host
+          |> String.downcase()
+          |> String.trim_leading("[")
+          |> String.trim_trailing("]")
+          |> String.trim_trailing(".")
+
+        normalized == "localhost" or
+          match?({:ok, {127, _, _, _}}, :inet.parse_address(String.to_charlist(normalized))) or
+          match?(
+            {:ok, {0, 0, 0, 0, 0, 0, 0, 1}},
+            :inet.parse_address(String.to_charlist(normalized))
+          )
+
+      _ ->
+        false
     end
   end
 

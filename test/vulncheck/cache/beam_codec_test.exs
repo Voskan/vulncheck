@@ -19,7 +19,10 @@ defmodule VulnCheck.Cache.BeamCodecTest do
       exports: [{"run", 1}],
       behaviours: ["Elixir.GenServer"],
       attributes: %{"vsn" => [1]},
-      edges: [%CallEdge{from: mfa_a, to: mfa_b, file: "lib/demo.ex", line: 12, kind: :static_call}],
+      edges: [
+        %CallEdge{from: mfa_a, to: mfa_b, file: "lib/demo.ex", line: 12, kind: :static_call},
+        %CallEdge{from: mfa_a, to: mfa_b, file: "lib/demo.ex", line: 13, kind: :protocol_dispatch}
+      ],
       dynamic_dispatches: [
         %DynamicCall{
           caller: mfa_a,
@@ -33,10 +36,12 @@ defmodule VulnCheck.Cache.BeamCodecTest do
         }
       ],
       module_refs: [{mfa_a, "Elixir.Helper", "lib/demo.ex", 15}],
+      activation_refs: [{mfa_a, "Elixir.Helper", "lib/demo.ex", 15}],
       mfa_refs: [
         %CallEdge{from: mfa_a, to: mfa_b, file: "lib/demo.ex", line: 16, kind: :static_call}
       ],
       init_literals: [{mfa_a, mfa_b, [{:atom, "ok"}], "lib/demo.ex", 17}],
+      typed_calls: [{mfa_a, mfa_b, ["Elixir.List"], false, "lib/demo.ex", 18}],
       imports: [{"Elixir.Helper", "go", 2}]
     }
   end
@@ -88,11 +93,26 @@ defmodule VulnCheck.Cache.BeamCodecTest do
     # Bad module_refs
     refute BeamCodec.valid?(strings, put_elem(packed, 12, [{:bad}]))
     refute BeamCodec.valid?(strings, put_elem(packed, 12, :bad))
-    # Bad init_literals
-    refute BeamCodec.valid?(strings, put_elem(packed, 14, [{:bad}]))
+    # Bad activation_refs
+    refute BeamCodec.valid?(strings, put_elem(packed, 13, [{:bad}]))
+    refute BeamCodec.valid?(strings, put_elem(packed, 13, :bad))
+    # Bad mfa_refs
+    refute BeamCodec.valid?(strings, put_elem(packed, 14, [bad_edge]))
     refute BeamCodec.valid?(strings, put_elem(packed, 14, :bad))
-    # Bad imports
-    refute BeamCodec.valid?(strings, put_elem(packed, 15, [{n, 0, 1}]))
+    # Bad init_literals
+    refute BeamCodec.valid?(strings, put_elem(packed, 15, [{:bad}]))
     refute BeamCodec.valid?(strings, put_elem(packed, 15, :bad))
+    # Bad typed_calls
+    refute BeamCodec.valid?(strings, put_elem(packed, 16, [{:bad}]))
+
+    refute BeamCodec.valid?(
+             strings,
+             put_elem(packed, 16, [{{0, 0, 1}, {0, 0, 1}, [n], false, nil, 1}])
+           )
+
+    refute BeamCodec.valid?(strings, put_elem(packed, 16, :bad))
+    # Bad imports
+    refute BeamCodec.valid?(strings, put_elem(packed, 17, [{n, 0, 1}]))
+    refute BeamCodec.valid?(strings, put_elem(packed, 17, :bad))
   end
 end

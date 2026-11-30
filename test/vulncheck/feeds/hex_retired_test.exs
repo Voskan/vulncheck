@@ -277,4 +277,83 @@ defmodule VulnCheck.Feeds.HexRetiredTest do
     assert {:ok, %{advisories: []}} = Store.load(ws, config(check_retired: false), opts)
     assert {:ok, %{advisories: []}} = Store.load(ws, config(), Keyword.put(opts, :retired, false))
   end
+
+  test "retries transient 429 and coalesces sustained 429 into one warning with circuit breaker" do
+    attempts = :counters.new(1, [])
+
+    retired_body =
+      JSON.encode!(%{
+        "name" => "pkg_a",
+        "releases" => [%{"version" => "1.0.0", "retirement" => %{"reason" => "security"}}]
+      })
+
+    transient_server =
+      VulnCheck.Test.HTTPServer.start!(fn %{path: "/hex/pkg_a"} ->
+        :counters.add(attempts, 1, 1)
+
+        if :counters.get(attempts, 1) == 1,
+          do: {429, [{"retry-after", "1"}], "slow down"},
+          else: {200, [], retired_body}
+      end)
+
+    ws1 = workspace([package("pkg_a", "1.0.0")])
+
+    assert {[%Advisory{package: "pkg_a"}], []} =
+             HexRetired.advisories(
+               ws1,
+               config(),
+               hex_api_url: transient_server.url <> "/hex",
+               http_opts: [retries: 2, retry_delay_ms: 1, max_retry_delay_ms: 10]
+             )
+
+    # Sustained 429 across 8 packages trips the circuit breaker and coalesces warnings
+    sustained_server =
+      VulnCheck.Test.HTTPServer.start!(fn _ -> {429, [{"retry-after", "60"}], "limit"} end)
+
+    pkgs = for i <- 1..8, do: package("pkg_#{i}", "1.0.0")
+
+    {advisories, warnings} =
+      HexRetired.advisories(
+        workspace(pkgs),
+        config(),
+        hex_api_url: sustained_server.url <> "/hex",
+        max_concurrency: 2,
+        http_opts: [retries: 1, retry_delay_ms: 1, max_retry_delay_ms: 5]
+      )
+
+    assert advisories == []
+    assert [warning] = warnings
+    assert warning =~ "HTTP 429"
+    assert warning =~ "8 package(s)"
+    assert length(VulnCheck.Test.HTTPServer.requests(sustained_server)) < 10
+  end
+
+  test "falls back to stale cached retirement metadata on 429 and bypasses pacing on fresh cache" do
+    cfg = config()
+    ws = workspace([package("plug_crypto", "2.0.0"), package("jason", "1.4.4")])
+
+    assert {[%Advisory{package: "plug_crypto"}], []} = HexRetired.advisories(ws, cfg, opts())
+    assert length(drain()) == 2
+
+    # Fresh cache hits must not incur pacing delay even with a large interval
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {[%Advisory{package: "plug_crypto"}], []} =
+             HexRetired.advisories(ws, cfg, opts(request_interval_ms: 1_000))
+
+    assert System.monotonic_time(:millisecond) - t0 < 500
+    assert drain() == []
+
+    # Expired cache + 429 falls back cleanly to stale cache with no warning
+    server_429 = VulnCheck.Test.HTTPServer.start!(fn _ -> {429, [], "rate limited"} end)
+
+    assert {[%Advisory{package: "plug_crypto"}], []} =
+             HexRetired.advisories(
+               ws,
+               cfg,
+               hex_api_url: server_429.url <> "/hex",
+               ttl: 0,
+               http_opts: [retries: 0, max_retry_delay_ms: 5]
+             )
+  end
 end

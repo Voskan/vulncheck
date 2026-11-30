@@ -8,7 +8,7 @@ defmodule VulnCheck.Cache do
       feeds/osv_hex_all.zip.entry            OSV Hex archive and metadata
       feeds/cves/<CVE-ID>.json.entry         EEF CNA / MITRE records and metadata
       feeds/hex/packages/<name>.json.entry   Hex.pm package metadata
-      beam-v4/<sha256>.etf                   cached module summaries
+      beam-v5/<sha256>.etf                   cached module summaries
 
   Every write goes to a unique temporary file that is then renamed into
   place, so concurrent CI jobs sharing a cache never observe partial files.
@@ -18,7 +18,7 @@ defmodule VulnCheck.Cache do
   alias VulnCheck.Cache.{BeamCodec, Bundle, Snapshot}
   alias VulnCheck.Types.ModuleSummary
 
-  @beam_cache_version 4
+  @beam_cache_version 5
   @max_beam_cache_bytes 16 * 1024 * 1024
   @max_beam_unpacked_bytes 32 * 1024 * 1024
 
@@ -56,7 +56,7 @@ defmodule VulnCheck.Cache do
 
   @doc "Directory holding cached `.beam` summaries."
   @spec beam_dir(Config.t()) :: String.t()
-  def beam_dir(config), do: Path.join(dir(config), "beam-v4")
+  def beam_dir(config), do: Path.join(dir(config), "beam-v#{@beam_cache_version}")
 
   defp default_dir do
     case System.get_env("XDG_CACHE_HOME") do
@@ -243,8 +243,9 @@ defmodule VulnCheck.Cache do
     end
   end
 
-  defp fallback(_cached, {:http_status, status} = reason, _opts) when status < 500,
-    do: {:error, reason}
+  defp fallback(_cached, {:http_status, status} = reason, _opts)
+       when status < 500 and status != 429,
+       do: {:error, reason}
 
   defp fallback({:ok, value, _body, meta}, reason, opts) do
     limit = Keyword.get(opts, :max_age)
@@ -425,7 +426,7 @@ defmodule VulnCheck.Cache do
   end
 
   defp beam_root(%Config{} = config), do: beam_dir(config)
-  defp beam_root(opts) when is_list(opts), do: Path.join(dir(opts), "beam-v4")
+  defp beam_root(opts) when is_list(opts), do: Path.join(dir(opts), "beam-v#{@beam_cache_version}")
 
   # Reject compressed ETF payloads declaring an uncompressed size above the
   # cap before `:erlang.binary_to_term/2` inflates them in C heap.

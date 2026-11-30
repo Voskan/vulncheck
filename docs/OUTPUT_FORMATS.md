@@ -126,7 +126,7 @@ All machine-readable outputs produced by `vulncheck` use deterministic key order
   },
   "tool": {
     "name": "vulncheck",
-    "version": "1.0.3"
+    "version": "1.0.4"
   },
   "warnings": []
 }
@@ -139,7 +139,7 @@ All machine-readable outputs produced by `vulncheck` use deterministic key order
 
 Within an OSV record, valid ratings for the installed package and version take precedence over the record-wide rating. Within each scope, valid v4.0 vectors take precedence over v3.x vectors. When several sources describe one vulnerability, the highest applicable score wins. Optional JSON fields `cvss_vector`, `cvss_method` and `cvss_source` describe the selected score as one rating. A computed v4.0 score includes the Threat and Environmental metrics when the vector carries them. Scores range from 0.0 to 10.0 and map to `none`, `low`, `medium`, `high` and `critical`. `none` counts as `low` for `--min-severity`. A qualitative label is the fallback when no valid score is available. `unknown` counts as `critical` for the gate.
 
-`trace[].kind` is how each hop was reached: `entrypoint` for the root, then `static_call`, `macro_expanded`, `behaviour_callback`, `supervisor_child`, `dynamic_apply` or `imports`. A chain whose root the project does not call itself (`reason: "daemon_call_chain"`, or a module named in the configuration) starts with a step 0 hop of kind `daemon_activation` or `config_activation`. That hop points to the project code, configuration line or `.app` file that makes the root live, and has a `note` such as `"starts Bandit"`. Its `mfa` is `null` when it points to a file rather than a function. A chain into a protocol client the project uses (`mint`, `gun`, `finch`) contains a hop of kind `incoming_data`: the client function that processes data received from the server, with the note `"processes data received by the mint client"`. Only activation and `incoming_data` hops carry `note`.
+`trace[].kind` is how each hop was reached: `entrypoint` for the root, then `static_call`, `macro_expanded`, `behaviour_callback`, `supervisor_child`, `dynamic_apply`, `dynamic_candidate`, `protocol_dispatch` or `imports`. A chain whose root the project does not call itself (`reason: "daemon_call_chain"`, or a module named in the configuration) starts with a step 0 hop of kind `daemon_activation` or `config_activation`. That hop points to the project code, configuration line or `.app` file that makes the root live, and has a `note` such as `"starts Bandit"`. Its `mfa` is `null` when it points to a file rather than a function. A chain into a protocol client the project uses (`mint`, `gun`, `finch`) contains a hop of kind `incoming_data`: the client function that processes data received from the server, with the note `"processes data received by the mint client"`. Only activation and `incoming_data` hops carry `note`.
 
 `package_scope` is `prod`, `build_only` (a `runtime: false` dependency or a package only such dependencies need) or `non_prod` (`only: [:dev, :test]`). `git_match_status` (`"confirmed"` or `"uncertain"`) appears on findings for Git dependencies, and `feed.sources` summarizes dependency source counts (`hex`, `git`, `path`). `target.elixir_version` records the Elixir version of the scanner VM (or `null` when unavailable), while `target.otp_release` records `--otp-version` if provided or the scanner VM's OTP release.
 

@@ -10,6 +10,7 @@ defmodule VulnCheck.Cache.BeamCodec do
     :supervisor_child,
     :dynamic_apply,
     :dynamic_candidate,
+    :protocol_dispatch,
     :imports
   ]
 
@@ -53,13 +54,8 @@ defmodule VulnCheck.Cache.BeamCodec do
     {edges, acc} = map_acc(s.edges, acc, &pack_edge/2)
     {dynamic_dispatches, acc} = map_acc(s.dynamic_dispatches, acc, &pack_dynamic/2)
 
-    {module_refs, acc} =
-      map_acc(s.module_refs, acc, fn {caller, mod, file, line}, a0 ->
-        {c_id, a1} = pack_mfa(caller, a0)
-        {m_id, a2} = intern(mod, a1)
-        {f_id, a3} = intern_opt(file, a2)
-        {{c_id, m_id, f_id, line}, a3}
-      end)
+    {module_refs, acc} = pack_module_refs(s.module_refs, acc)
+    {activation_refs, acc} = pack_module_refs(s.activation_refs, acc)
 
     {mfa_refs, acc} = map_acc(s.mfa_refs, acc, &pack_edge/2)
 
@@ -69,6 +65,15 @@ defmodule VulnCheck.Cache.BeamCodec do
         {t_id, a2} = pack_mfa(target, a1)
         {f_id, a3} = intern_opt(file, a2)
         {{c_id, t_id, args, f_id, line}, a3}
+      end)
+
+    {typed_calls, acc} =
+      map_acc(s.typed_calls, acc, fn {caller, target, types, exhaustive?, file, line}, a0 ->
+        {c_id, a1} = pack_mfa(caller, a0)
+        {t_id, a2} = pack_mfa(target, a1)
+        {type_ids, a3} = map_acc(types, a2, &intern/2)
+        {f_id, a4} = intern_opt(file, a3)
+        {{c_id, t_id, type_ids, exhaustive?, f_id, line}, a4}
       end)
 
     {imports, acc} =
@@ -82,15 +87,15 @@ defmodule VulnCheck.Cache.BeamCodec do
 
     packed =
       {mod_id, source_id, sha_id, pkg_id, s.has_debug_info, functions, Map.new(function_lines),
-       exports, behaviours, Map.new(attributes), edges, dynamic_dispatches, module_refs, mfa_refs,
-       init_literals, imports}
+       exports, behaviours, Map.new(attributes), edges, dynamic_dispatches, module_refs,
+       activation_refs, mfa_refs, init_literals, typed_calls, imports}
 
     {strings, packed}
   end
 
   @spec valid?(term(), term()) :: boolean()
   def valid?(strings, packed)
-      when is_tuple(strings) and is_tuple(packed) and tuple_size(packed) == 16 do
+      when is_tuple(strings) and is_tuple(packed) and tuple_size(packed) == 18 do
     n = tuple_size(strings)
 
     strings_ok? =
@@ -99,8 +104,8 @@ defmodule VulnCheck.Cache.BeamCodec do
 
     if strings_ok? do
       {mod_id, source_id, sha_id, pkg_id, has_debug_info, functions, function_lines, exports,
-       behaviours, attributes, edges, dynamic_dispatches, module_refs, mfa_refs, init_literals,
-       imports} = packed
+       behaviours, attributes, edges, dynamic_dispatches, module_refs, activation_refs, mfa_refs,
+       init_literals, typed_calls, imports} = packed
 
       idx?(mod_id, n) and elem(strings, mod_id) != "" and
         opt_idx?(source_id, n) and opt_idx?(sha_id, n) and opt_idx?(pkg_id, n) and
@@ -113,8 +118,10 @@ defmodule VulnCheck.Cache.BeamCodec do
         valid_edges?(edges, n) and
         valid_dynamic_dispatches?(dynamic_dispatches, n) and
         valid_module_refs?(module_refs, n) and
+        valid_module_refs?(activation_refs, n) and
         valid_edges?(mfa_refs, n) and
         valid_init_literals?(init_literals, n) and
+        valid_typed_calls?(typed_calls, n) and
         valid_imports?(imports, n)
     else
       false
@@ -129,8 +136,8 @@ defmodule VulnCheck.Cache.BeamCodec do
     {strings, pool} = pool_strings(strings, pool)
 
     {mod_id, source_id, sha_id, pkg_id, has_debug_info, functions, function_lines, exports,
-     behaviours, attributes, edges, dynamic_dispatches, module_refs, mfa_refs, init_literals,
-     imports} = packed
+     behaviours, attributes, edges, dynamic_dispatches, module_refs, activation_refs, mfa_refs,
+     init_literals, typed_calls, imports} = packed
 
     summary = %ModuleSummary{
       module: elem(strings, mod_id),
@@ -146,15 +153,18 @@ defmodule VulnCheck.Cache.BeamCodec do
       attributes: Map.new(attributes, fn {kid, v} -> {elem(strings, kid), v} end),
       edges: Enum.map(edges, &unpack_edge(&1, strings)),
       dynamic_dispatches: Enum.map(dynamic_dispatches, &unpack_dynamic(&1, strings)),
-      module_refs:
-        Enum.map(module_refs, fn {caller, mid, fid, line} ->
-          {unpack_mfa(caller, strings), elem(strings, mid), str_opt(strings, fid), line}
-        end),
+      module_refs: unpack_module_refs(module_refs, strings),
+      activation_refs: unpack_module_refs(activation_refs, strings),
       mfa_refs: Enum.map(mfa_refs, &unpack_edge(&1, strings)),
       init_literals:
         Enum.map(init_literals, fn {caller, target, args, fid, line} ->
           {unpack_mfa(caller, strings), unpack_mfa(target, strings), args, str_opt(strings, fid),
            line}
+        end),
+      typed_calls:
+        Enum.map(typed_calls, fn {caller, target, type_ids, exhaustive?, fid, line} ->
+          {unpack_mfa(caller, strings), unpack_mfa(target, strings),
+           Enum.map(type_ids, &elem(strings, &1)), exhaustive?, str_opt(strings, fid), line}
         end),
       imports:
         Enum.map(imports, fn {mid, fid, a} -> {elem(strings, mid), elem(strings, fid), a} end)
@@ -186,6 +196,15 @@ defmodule VulnCheck.Cache.BeamCodec do
       end)
 
     {Enum.reverse(rev), acc}
+  end
+
+  defp pack_module_refs(refs, acc) do
+    map_acc(refs, acc, fn {caller, mod, file, line}, a0 ->
+      {c_id, a1} = pack_mfa(caller, a0)
+      {m_id, a2} = intern(mod, a1)
+      {f_id, a3} = intern_opt(file, a2)
+      {{c_id, m_id, f_id, line}, a3}
+    end)
   end
 
   defp pack_mfa(%MFA{module: m, function: f, arity: a}, acc) do
@@ -232,6 +251,12 @@ defmodule VulnCheck.Cache.BeamCodec do
 
   defp str_opt(_strings, nil), do: nil
   defp str_opt(strings, idx), do: elem(strings, idx)
+
+  defp unpack_module_refs(refs, strings) do
+    Enum.map(refs, fn {caller, mid, fid, line} ->
+      {unpack_mfa(caller, strings), elem(strings, mid), str_opt(strings, fid), line}
+    end)
+  end
 
   defp unpack_mfa({mid, fid, a}, strings),
     do: %MFA{module: elem(strings, mid), function: elem(strings, fid), arity: a}
@@ -358,6 +383,20 @@ defmodule VulnCheck.Cache.BeamCodec do
   end
 
   defp valid_init_literals?(_, _n), do: false
+
+  defp valid_typed_calls?(list, n) when is_list(list) do
+    proper_all?(list, fn
+      {caller, target, type_ids, exhaustive?, file_id, line} ->
+        valid_mfa?(caller, n) and valid_mfa?(target, n) and valid_idx_list?(type_ids, n) and
+          is_boolean(exhaustive?) and opt_idx?(file_id, n) and
+          (is_nil(line) or (is_integer(line) and line >= 0))
+
+      _ ->
+        false
+    end)
+  end
+
+  defp valid_typed_calls?(_, _n), do: false
 
   defp valid_imports?(list, n) when is_list(list) do
     proper_all?(list, fn

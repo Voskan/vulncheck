@@ -63,6 +63,55 @@ defmodule VulnCheck.HTTPTest do
     assert length(HTTPServer.requests(server)) == 2
   end
 
+  test "retries 429 responses honoring Retry-After and X-RateLimit-Reset with cap" do
+    counter = :counters.new(1, [])
+    future_reset = Integer.to_string(System.system_time(:second) + 60)
+
+    server =
+      HTTPServer.start!(fn _ ->
+        :counters.add(counter, 1, 1)
+
+        case :counters.get(counter, 1) do
+          1 -> {429, [{"retry-after", "30"}], "rate limited"}
+          2 -> {429, [{"x-ratelimit-reset", future_reset}], "rate limited"}
+          _ -> {200, [], "recovered"}
+        end
+      end)
+
+    t0 = System.monotonic_time(:millisecond)
+
+    assert {:ok, %{status: 200, body: "recovered"}} =
+             HTTP.get(
+               server.url <> "/pkg",
+               [],
+               retries: 2,
+               retry_delay_ms: 1,
+               max_retry_delay_ms: 25,
+               timeout: 5_000
+             )
+
+    elapsed = System.monotonic_time(:millisecond) - t0
+    assert length(HTTPServer.requests(server)) == 3
+    assert elapsed >= 40
+    assert elapsed < 2_000
+  end
+
+  test "returns 429 after exhausting retry budget" do
+    server = HTTPServer.start!(fn _ -> {429, [{"retry-after", "10"}], "slow down"} end)
+
+    assert {:ok, %{status: 429}} =
+             HTTP.get(
+               server.url <> "/pkg",
+               [],
+               retries: 1,
+               retry_delay_ms: 1,
+               max_retry_delay_ms: 5,
+               timeout: 5_000
+             )
+
+    assert length(HTTPServer.requests(server)) == 2
+  end
+
   test "refuses plain http to non-loopback hosts" do
     assert {:error, {:insecure_url, "http://example.com/x"}} = HTTP.get("http://example.com/x")
     assert {:error, {:invalid_url, _}} = HTTP.get("ftp://example.com/x")

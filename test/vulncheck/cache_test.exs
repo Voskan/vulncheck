@@ -18,7 +18,7 @@ defmodule VulnCheck.CacheTest do
     assert Cache.dir(cache_dir: "/opt/c") == "/opt/c"
     assert Cache.dir(%Config{}) =~ "vulncheck"
     assert Cache.feeds_dir(%Config{cache_dir: "/c"}) == "/c/feeds"
-    assert Cache.beam_dir(%Config{cache_dir: "/c"}) == "/c/beam-v4"
+    assert Cache.beam_dir(%Config{cache_dir: "/c"}) == "/c/beam-v5"
   end
 
   test "atomic writes survive 20 concurrent writers" do
@@ -114,6 +114,9 @@ defmodule VulnCheck.CacheTest do
       HTTPServer.set_handler(server, fn _ -> {500, [], "boom"} end)
       assert {:ok, "v1", :stale} = Cache.fetch(url, "feed", config, @fast)
 
+      HTTPServer.set_handler(server, fn _ -> {429, [{"retry-after", "60"}], "slow down"} end)
+      assert {:ok, "v1", :stale} = Cache.fetch(url, "feed", config, @fast)
+
       HTTPServer.set_handler(server, fn _ -> {404, [], ""} end)
       assert {:error, {:http_status, 404}} = Cache.fetch(url, "feed", config, @fast)
 
@@ -202,6 +205,9 @@ defmodule VulnCheck.CacheTest do
 
       old_v3 = %VulnCheck.Types.ModuleSummary{module: "Elixir.Demo"}
       File.write!(path, :erlang.term_to_binary({:vulncheck_beam, 3, sha, old_v3}))
+      assert :miss = Cache.get_beam(config, sha)
+
+      File.write!(path, :erlang.term_to_binary({:vulncheck_beam, 4, sha, {~w(), {}}}))
       assert :miss = Cache.get_beam(config, sha)
 
       assert :miss = Cache.get_beam(config, "../escape")

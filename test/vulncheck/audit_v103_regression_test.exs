@@ -1114,7 +1114,7 @@ defmodule VulnCheck.AuditV103RegressionTest do
 
       {code, out, _err} = run_cli(["--version"])
       assert code == 0
-      assert out =~ "vulncheck 1.0.3"
+      assert out =~ "vulncheck #{VulnCheck.version()}"
 
       dir = Tmp.mkdir!("v103-diff-dash-h")
       {code, out, _err} = run_cli(["--project-dir", dir, "--diff", "-h"])

@@ -110,7 +110,8 @@ defmodule VulnCheck.Entrypoints do
     configured =
       Enum.uniq(adapters.config_refs ++ Enum.flat_map(adapters.configured, &elem(&1, 1)))
 
-    synthetic = synthesize(graph, roots, configured, adapters.config_dynamic?)
+    clients = client_roots(workspace, graph)
+    synthetic = synthesize(graph, roots, clients, configured, adapters.config_dynamic?)
 
     model = %EntrypointModel{
       roots: roots,
@@ -121,7 +122,7 @@ defmodule VulnCheck.Entrypoints do
       inactive_adapter_packages: adapters.inactive,
       resolved_dynamic_modules: synthetic.resolved_dynamic_modules,
       resolved_dynamic_calls: synthetic.resolved_dynamic_calls,
-      client_roots: client_roots(workspace, graph),
+      client_roots: clients,
       active_plug_parsers: synthetic.active_plug_parsers,
       boot_tree_known: otp.boot_tree_known,
       untracked_fun_sources: adapters.untracked_fun_sources,
@@ -134,7 +135,7 @@ defmodule VulnCheck.Entrypoints do
       notes: otp.notes ++ adapters.notes
     }
 
-    {model, CallGraph.add_edges(graph, synthetic.edges)}
+    {model, apply_synthetic(graph, synthetic)}
   end
 
   # Framework rules read configurations and module names, which only count
@@ -148,9 +149,9 @@ defmodule VulnCheck.Entrypoints do
   @refine_rounds 10
   @refined_modules ["Elixir.Plug.Parsers", "Elixir.Tesla"]
 
-  defp synthesize(graph, roots, configured, config_dynamic?) do
+  defp synthesize(graph, roots, clients, configured, config_dynamic?) do
     if needs_refinement?(graph) do
-      grow(graph, roots, configured, config_dynamic?, MapSet.new(), nil, @refine_rounds)
+      grow(graph, roots, clients, configured, config_dynamic?, MapSet.new(), nil, @refine_rounds)
     else
       Behaviours.synthesize(graph,
         configured_modules: configured,
@@ -162,19 +163,19 @@ defmodule VulnCheck.Entrypoints do
   defp needs_refinement?(%CallGraph{modules: modules} = graph) do
     Enum.any?(@refined_modules, &CallGraph.module?(graph, &1)) or
       CallGraph.module?(graph, "Elixir.Phoenix.Router") or
-      Enum.any?(modules, fn {_name, %ModuleSummary{behaviours: behaviours}} ->
-        "Elixir.Phoenix.Controller" in behaviours
+      Enum.any?(modules, fn {_name, %ModuleSummary{behaviours: behaviours, attributes: attrs}} ->
+        "Elixir.Phoenix.Controller" in behaviours or Map.has_key?(attrs, "__impl__")
       end)
   end
 
-  defp grow(graph, _roots, configured, config_dynamic?, _reachable, _previous, 0),
+  defp grow(graph, _roots, _clients, configured, config_dynamic?, _reachable, _previous, 0),
     do:
       Behaviours.synthesize(graph,
         configured_modules: configured,
         config_dynamic: config_dynamic?
       )
 
-  defp grow(graph, roots, configured, config_dynamic?, reachable, previous, rounds) do
+  defp grow(graph, roots, clients, configured, config_dynamic?, reachable, previous, rounds) do
     synthetic =
       Behaviours.synthesize(graph,
         reachable: reachable,
@@ -185,8 +186,50 @@ defmodule VulnCheck.Entrypoints do
     if previous != nil and synthetic.state == previous.state do
       synthetic
     else
-      next = graph |> CallGraph.add_edges(synthetic.edges) |> CallGraph.reachable(roots)
-      grow(graph, roots, configured, config_dynamic?, next, synthetic, rounds - 1)
+      next =
+        graph
+        |> apply_synthetic(synthetic)
+        |> reachable_with_clients(roots, clients)
+
+      grow(graph, roots, clients, configured, config_dynamic?, next, synthetic, rounds - 1)
+    end
+  end
+
+  defp apply_synthetic(graph, synthetic) do
+    graph
+    |> CallGraph.remove_edges(synthetic.suppressed_edges)
+    |> CallGraph.add_edges(synthetic.edges)
+  end
+
+  defp reachable_with_clients(graph, roots, []), do: CallGraph.reachable(graph, roots)
+
+  defp reachable_with_clients(graph, roots, clients) do
+    package_of = Map.new(graph.modules, fn {name, summary} -> {name, summary.package} end)
+    expand_clients(graph, CallGraph.reachable(graph, roots), clients, package_of)
+  end
+
+  defp expand_clients(graph, reachable, clients, package_of) do
+    reachable_pkgs =
+      reachable
+      |> Enum.flat_map(fn %MFA{module: mod} ->
+        case Map.fetch(package_of, mod) do
+          {:ok, pkg} when is_binary(pkg) -> [pkg]
+          _ -> []
+        end
+      end)
+      |> MapSet.new()
+
+    fresh =
+      for %Entrypoint{mfa: mfa, source: pkg} <- clients,
+          MapSet.member?(reachable_pkgs, pkg),
+          not MapSet.member?(reachable, mfa),
+          do: mfa
+
+    if fresh == [] do
+      reachable
+    else
+      expanded = MapSet.union(reachable, CallGraph.reachable(graph, fresh))
+      expand_clients(graph, expanded, clients, package_of)
     end
   end
 

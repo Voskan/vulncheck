@@ -90,8 +90,61 @@ defmodule VulnCheck.Entrypoints.Behaviours do
   @protocol_internal ~w(__protocol__/1 impl_for/1 impl_for!/1 __info__/1 module_info/0 module_info/1 behaviour_info/1)
   @internal_exports ~w(module_info __info__ behaviour_info)
 
+  @builtin_protocol_targets MapSet.new([
+                              "Elixir.Any",
+                              "Elixir.Atom",
+                              "Elixir.BitString",
+                              "Elixir.Float",
+                              "Elixir.Function",
+                              "Elixir.Integer",
+                              "Elixir.List",
+                              "Elixir.Map",
+                              "Elixir.PID",
+                              "Elixir.Port",
+                              "Elixir.Reference",
+                              "Elixir.Tuple"
+                            ])
+
+  @enum_reduce_functions MapSet.new(~w(
+    all? any? at chunk_by chunk_every chunk_while concat count count_until
+    dedup dedup_by drop drop_every drop_while each empty? fetch fetch!
+    filter find find_index find_value flat_map flat_map_reduce frequencies
+    frequencies_by group_by intersperse into join map map_every map_intersperse
+    map_join map_reduce max max_by member? min min_by min_max min_max_by
+    product random reduce reduce_while reject reverse reverse_slice scan
+    shuffle slice sort sort_by split split_while split_with sum take
+    take_every take_random take_while to_list uniq uniq_by unzip with_index
+    zip zip_reduce zip_with
+  ))
+
+  @protocol_struct_builders MapSet.new([
+                              {"Elixir.Module", "concat", 1},
+                              {"Elixir.Module", "concat", 2},
+                              {"Elixir.Module", "safe_concat", 1},
+                              {"Elixir.Module", "safe_concat", 2},
+                              {"erlang", "binary_to_term", 1},
+                              {"erlang", "binary_to_term", 2},
+                              {"Elixir.Plug.Crypto", "non_executable_binary_to_term", 1},
+                              {"Elixir.Plug.Crypto", "non_executable_binary_to_term", 2},
+                              {"Elixir.Code", "eval_string", 1},
+                              {"Elixir.Code", "eval_string", 2},
+                              {"Elixir.Code", "eval_string", 3},
+                              {"Elixir.Code", "eval_quoted", 1},
+                              {"Elixir.Code", "eval_quoted", 2},
+                              {"Elixir.Code", "eval_quoted", 3},
+                              {"file", "consult", 1},
+                              {"erl_eval", "exprs", 2},
+                              {"erl_eval", "exprs", 3},
+                              {"erl_eval", "exprs", 4},
+                              {"erl_eval", "expr", 2},
+                              {"erl_eval", "expr", 3},
+                              {"erl_eval", "expr", 4},
+                              {"erl_eval", "expr", 5}
+                            ])
+
   @type result :: %{
           edges: [CallEdge.t()],
+          suppressed_edges: MapSet.t({MFA.t(), MFA.t()}),
           resolved_dynamic_modules: %{String.t() => [String.t()]},
           resolved_dynamic_calls: MapSet.t(DynamicCall.t()),
           active_plug_parsers: [String.t()] | :all,
@@ -122,12 +175,14 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     {parsers, parser_edges, parser_resolved, parser_dispatch} =
       plug_parsers(modules, exports, reachable)
 
-    {protocol_edges, protocol_resolved} = protocols(sorted, exports)
-    resolved = Map.merge(parser_resolved, protocol_resolved)
-
     configured = Keyword.get(opts, :configured_modules, [])
     configured_set = MapSet.new(configured)
     config_dynamic? = Keyword.get(opts, :config_dynamic, false)
+
+    {protocol_edges, protocol_resolved, protocol_resolved_calls, suppressed_edges, protocol_state} =
+      protocols(sorted, exports, reachable, configured_set, config_dynamic?, parser_resolved)
+
+    resolved = Map.merge(parser_resolved, protocol_resolved)
     named = named_modules(sorted, reachable, configured)
 
     router_dispatch = phoenix_router_dispatch(modules, exports, named)
@@ -138,7 +193,10 @@ defmodule VulnCheck.Entrypoints.Behaviours do
         tesla_stack(sorted, modules, exports, named, configured) ++
         router_dispatch
 
-    preliminary_resolved_calls = MapSet.new(dispatch, &elem(&1, 0))
+    preliminary_resolved_calls =
+      dispatch
+      |> MapSet.new(&elem(&1, 0))
+      |> MapSet.union(protocol_resolved_calls)
 
     {controller_edges, controller_resolved_calls, controller_state} =
       phoenix_controllers(
@@ -163,12 +221,13 @@ defmodule VulnCheck.Entrypoints.Behaviours do
 
     %{
       edges: edges,
+      suppressed_edges: suppressed_edges,
       resolved_dynamic_modules: resolved,
       resolved_dynamic_calls: resolved_calls,
       active_plug_parsers: parsers,
       state:
         {parsers, Enum.sort(Enum.map(dispatch, fn {call, targets} -> {call, targets} end)),
-         Enum.sort(controller_state)}
+         Enum.sort(controller_state), protocol_state}
     }
   end
 
@@ -210,7 +269,12 @@ defmodule VulnCheck.Entrypoints.Behaviours do
     end
   end
 
-  defp reference_edges(%ModuleSummary{module_refs: refs}, modules, _defined, plug_parsers_loaded?) do
+  defp reference_edges(
+         %ModuleSummary{activation_refs: refs},
+         modules,
+         _defined,
+         plug_parsers_loaded?
+       ) do
     refs
     |> Enum.flat_map(fn {caller, ref, file, line} ->
       case Map.fetch(modules, ref) do
@@ -658,51 +722,334 @@ defmodule VulnCheck.Entrypoints.Behaviours do
   end
 
   # Protocol dispatch: `Proto.fun(data)` runs `Impl.fun(data)`.
-  defp protocols(sorted, exports) do
-    protocols =
+  #
+  #   * Call sites whose first argument has a statically known type resolve
+  #     directly to the matching `defimpl` with a proven `:dynamic_apply` edge
+  #     (and suppress the polymorphic hop when all calls from that caller to
+  #     that protocol MFA are statically typed).
+  #   * Unresolved protocol dispatch fans out ONLY to built-in type impls and
+  #     struct impls whose target struct is constructible/live in the reachable
+  #     closure (or all impls when an untracked term/struct constructor escapes),
+  #     using the non-proven `:protocol_dispatch` edge kind.
+  defp protocols(sorted, exports, reachable, configured_set, config_dynamic?, parser_resolved) do
+    loaded_protocols =
       sorted
       |> Enum.filter(&protocol?/1)
-      |> Map.new(&{&1.module, []})
+      |> MapSet.new(& &1.module)
 
-    impls =
-      Enum.reduce(sorted, protocols, fn summary, acc ->
-        case impl_of(summary) do
-          protocol when is_map_key(acc, protocol) ->
-            Map.update!(acc, protocol, &[summary.module | &1])
+    fallback_to_any =
+      sorted
+      |> Enum.filter(&protocol_fallback_to_any?/1)
+      |> MapSet.new(& &1.module)
 
-          _ ->
-            acc
+    {all_impls_by_protocol, impl_lookup} =
+      Enum.reduce(sorted, {Map.new(loaded_protocols, &{&1, []}), %{}}, fn summary, {by_p, lkp} ->
+        case impl_info(summary) do
+          {protocol, target_type} ->
+            by_p =
+              Map.update(
+                by_p,
+                protocol,
+                [{target_type, summary.module}],
+                &[{target_type, summary.module} | &1]
+              )
+
+            lkp =
+              if target_type, do: Map.put(lkp, {protocol, target_type}, summary.module), else: lkp
+
+            {by_p, lkp}
+
+          nil ->
+            {by_p, lkp}
         end
       end)
-      |> Map.new(fn {protocol, list} -> {protocol, Enum.sort(list)} end)
 
-    edges =
-      for {protocol, impl_modules} <- Enum.sort(impls),
-          {function, arity} <- Enum.sort(Map.get(exports, protocol, MapSet.new())),
-          "#{function}/#{arity}" not in @protocol_internal,
+    {struct_escape?, live_structs} =
+      protocol_struct_liveness(
+        sorted,
+        loaded_protocols,
+        reachable,
+        configured_set,
+        config_dynamic?,
+        parser_resolved
+      )
+
+    active_impls =
+      Map.new(all_impls_by_protocol, fn {protocol, entries} ->
+        active =
+          entries
+          |> Enum.filter(fn {target_type, _impl_mod} ->
+            reachable == :all or struct_escape? or is_nil(target_type) or
+              MapSet.member?(@builtin_protocol_targets, target_type) or
+              Map.has_key?(live_structs, target_type)
+          end)
+          |> Enum.map(&elem(&1, 1))
+          |> Enum.uniq()
+          |> Enum.sort()
+
+        {protocol, active}
+      end)
+
+    fanout_edges =
+      for {protocol, impl_modules} <- Enum.sort(active_impls),
+          impl_modules != [],
+          {function, arity} <- protocol_functions(protocol, impl_modules, loaded_protocols, exports),
           impl <- impl_modules,
           MapSet.member?(Map.get(exports, impl, MapSet.new()), {function, arity}) do
         %CallEdge{
           from: %MFA{module: protocol, function: function, arity: arity},
           to: %MFA{module: impl, function: function, arity: arity},
-          kind: :behaviour_callback
+          kind: :protocol_dispatch
         }
       end
 
-    {edges, impls}
+    {typed_edges, suppressed_edges, typed_resolved_calls} =
+      typed_protocol_edges(
+        sorted,
+        all_impls_by_protocol,
+        impl_lookup,
+        fallback_to_any,
+        exports
+      )
+
+    internal_protocol_calls =
+      for %ModuleSummary{module: mod, dynamic_dispatches: calls} <- sorted,
+          MapSet.member?(loaded_protocols, mod),
+          %DynamicCall{} = call <- calls,
+          into: MapSet.new(),
+          do: call
+
+    protocol_resolved =
+      for proto <- loaded_protocols, into: %{} do
+        {proto, Map.get(active_impls, proto, [])}
+      end
+
+    protocol_resolved_calls = MapSet.union(internal_protocol_calls, typed_resolved_calls)
+    protocol_state = {struct_escape?, Enum.sort(active_impls)}
+
+    {typed_edges ++ fanout_edges, protocol_resolved, protocol_resolved_calls, suppressed_edges,
+     protocol_state}
+  end
+
+  defp protocol_functions(protocol, impl_modules, loaded_protocols, exports) do
+    if MapSet.member?(loaded_protocols, protocol) do
+      exports
+      |> Map.get(protocol, MapSet.new())
+      |> Enum.reject(fn {function, arity} -> "#{function}/#{arity}" in @protocol_internal end)
+      |> Enum.sort()
+    else
+      impl_modules
+      |> Enum.flat_map(&MapSet.to_list(Map.get(exports, &1, MapSet.new())))
+      |> Enum.uniq()
+      |> Enum.reject(fn {function, arity} ->
+        "#{function}/#{arity}" in @protocol_internal or {function, arity} == {"__impl__", 1}
+      end)
+      |> Enum.sort()
+    end
+  end
+
+  defp protocol_struct_liveness(
+         _sorted,
+         _loaded_protocols,
+         :all,
+         _configured_set,
+         _config_dynamic?,
+         _parser_resolved
+       ),
+       do: {true, %{}}
+
+  defp protocol_struct_liveness(
+         sorted,
+         loaded_protocols,
+         reachable,
+         configured_set,
+         config_dynamic?,
+         parser_resolved
+       ) do
+    in_scope? = fn caller -> MapSet.member?(reachable, caller) end
+    reachable_mods = MapSet.new(reachable, & &1.module)
+
+    struct_escape? =
+      config_dynamic? or
+        Enum.any?(sorted, fn %ModuleSummary{
+                               module: mod,
+                               has_debug_info: has_debug,
+                               edges: edges,
+                               init_literals: lits
+                             } ->
+          (not has_debug and MapSet.member?(reachable_mods, mod)) or
+            (not Map.has_key?(parser_resolved, mod) and not MapSet.member?(loaded_protocols, mod) and
+               Enum.any?(edges, fn %CallEdge{from: from, to: to} ->
+                 in_scope?.(from) and
+                   MapSet.member?(@protocol_struct_builders, {to.module, to.function, to.arity})
+               end)) or
+            Enum.any?(lits, fn
+              {caller, %MFA{module: "Elixir.Kernel", function: f, arity: a}, [:dynamic | _], _, _}
+              when f in ["struct", "struct!"] and a in [1, 2] ->
+                in_scope?.(caller)
+
+              _ ->
+                false
+            end)
+        end)
+
+    if struct_escape? do
+      {true, %{}}
+    else
+      ref_structs =
+        for %ModuleSummary{module: mod, module_refs: refs} <- sorted,
+            not MapSet.member?(loaded_protocols, mod),
+            {caller, ref, _file, _line} <- refs,
+            in_scope?.(caller),
+            caller.function not in ["__protocol__", "impl_for", "impl_for!", "struct_impl_for"],
+            do: ref
+
+      literal_structs =
+        for %ModuleSummary{init_literals: lits} <- sorted,
+            {caller, %MFA{module: "Elixir.Kernel", function: f, arity: a}, [arg0 | _], _, _} <-
+              lits,
+            f in ["struct", "struct!"] and a in [1, 2],
+            in_scope?.(caller),
+            struct_mod <- struct_literal_target(arg0),
+            do: struct_mod
+
+      live =
+        (MapSet.to_list(reachable_mods) ++
+           MapSet.to_list(configured_set) ++ ref_structs ++ literal_structs)
+        |> Map.new(&{&1, true})
+
+      {false, live}
+    end
+  end
+
+  defp struct_literal_target({:atom, mod}), do: [mod]
+
+  defp struct_literal_target({:map, pairs}) do
+    Enum.flat_map(pairs, fn
+      {{:atom, "__struct__"}, {:atom, mod}} -> [mod]
+      _ -> []
+    end)
+  end
+
+  defp struct_literal_target(_other), do: []
+
+  defp typed_protocol_edges(sorted, all_impls_by_protocol, impl_lookup, fallback_to_any, exports) do
+    Enum.reduce(sorted, {[], MapSet.new(), MapSet.new()}, fn
+      %ModuleSummary{typed_calls: calls, dynamic_dispatches: dcalls},
+      {edges_acc, suppressed_acc, resolved_acc} ->
+        Enum.reduce(calls, {edges_acc, suppressed_acc, resolved_acc}, fn
+          {caller, %MFA{module: target_mod, function: fun, arity: arity} = target_mfa, types,
+           exhaustive?, file, line},
+          {e_acc, s_acc, r_acc} ->
+            cond do
+              Map.has_key?(all_impls_by_protocol, target_mod) and
+                  "#{fun}/#{arity}" not in @protocol_internal ->
+                new_edges =
+                  for type <- types,
+                      impl_mod =
+                        resolve_protocol_impl(target_mod, type, impl_lookup, fallback_to_any),
+                      impl_mod != nil,
+                      MapSet.member?(Map.get(exports, impl_mod, MapSet.new()), {fun, arity}) do
+                    %CallEdge{
+                      from: caller,
+                      to: %MFA{module: impl_mod, function: fun, arity: arity},
+                      file: file,
+                      line: line,
+                      kind: :dynamic_apply
+                    }
+                  end
+
+                s_acc = if exhaustive?, do: MapSet.put(s_acc, {caller, target_mfa}), else: s_acc
+
+                r_acc =
+                  Enum.reduce(dcalls, r_acc, fn
+                    %DynamicCall{
+                      caller: ^caller,
+                      known_module: nil,
+                      known_function: ^fun,
+                      arity: ^arity,
+                      file: ^file,
+                      line: ^line
+                    } = dc,
+                    acc ->
+                      MapSet.put(acc, dc)
+
+                    _, acc ->
+                      acc
+                  end)
+
+                {new_edges ++ e_acc, s_acc, r_acc}
+
+              target_mod == "Elixir.Enum" and MapSet.member?(@enum_reduce_functions, fun) and
+                  Map.has_key?(all_impls_by_protocol, "Elixir.Enumerable") ->
+                new_edges =
+                  for type <- types,
+                      impl_mod =
+                        resolve_protocol_impl(
+                          "Elixir.Enumerable",
+                          type,
+                          impl_lookup,
+                          fallback_to_any
+                        ),
+                      impl_mod != nil,
+                      MapSet.member?(Map.get(exports, impl_mod, MapSet.new()), {"reduce", 3}) do
+                    %CallEdge{
+                      from: caller,
+                      to: %MFA{module: impl_mod, function: "reduce", arity: 3},
+                      file: file,
+                      line: line,
+                      kind: :dynamic_apply
+                    }
+                  end
+
+                {new_edges ++ e_acc, s_acc, r_acc}
+
+              true ->
+                {e_acc, s_acc, r_acc}
+            end
+        end)
+    end)
+  end
+
+  defp resolve_protocol_impl(protocol, type, impl_lookup, fallback_to_any) do
+    case Map.fetch(impl_lookup, {protocol, type}) do
+      {:ok, impl_mod} ->
+        impl_mod
+
+      :error ->
+        if MapSet.member?(fallback_to_any, protocol),
+          do: Map.get(impl_lookup, {protocol, "Elixir.Any"}),
+          else: nil
+    end
   end
 
   defp protocol?(%ModuleSummary{} = s),
     do: Map.has_key?(s.attributes, "__protocol__") or "Elixir.Protocol" in s.behaviours
 
-  defp impl_of(%ModuleSummary{attributes: attributes}) do
-    attributes
-    |> Map.get("__impl__", [])
-    |> List.flatten()
-    |> Enum.find_value(fn
-      {:tuple, [{:atom, "protocol"}, {:atom, protocol}]} -> protocol
-      _ -> nil
-    end)
+  defp protocol_fallback_to_any?(%ModuleSummary{attributes: attributes} = s) do
+    protocol?(s) and
+      attributes
+      |> Map.get("__protocol__", [])
+      |> List.flatten()
+      |> Enum.any?(&match?({:tuple, [{:atom, "fallback_to_any"}, {:atom, "true"}]}, &1))
+  end
+
+  defp impl_info(%ModuleSummary{attributes: attributes}) do
+    entries = attributes |> Map.get("__impl__", []) |> List.flatten()
+
+    protocol =
+      Enum.find_value(entries, fn
+        {:tuple, [{:atom, "protocol"}, {:atom, protocol}]} -> protocol
+        _ -> nil
+      end)
+
+    target =
+      Enum.find_value(entries, fn
+        {:tuple, [{:atom, "for"}, {:atom, target}]} -> target
+        _ -> nil
+      end)
+
+    if protocol, do: {protocol, target}, else: nil
   end
 
   # Plug.Parsers dispatches to parser modules computed from its options.

@@ -10,8 +10,10 @@ defmodule VulnCheck.HTTP do
       `:max_body_bytes` (default 50 MiB). For other responses, `:httpc` delivers
       the buffered body before the client can check its size.
     * Partial responses are rejected because feed requests require a complete body.
-    * Transient failures (`502`, `503`, `504`, timeouts, closed sockets) are
-      retried up to two times with jitter.
+    * Transient failures (`429`, `502`, `503`, `504`, timeouts, closed sockets)
+      are retried up to two times, honoring `Retry-After` and
+      `X-RateLimit-Reset` headers (capped by `:max_retry_delay_ms`) or falling
+      back to exponential backoff with jitter.
     * Redirects are followed manually (at most 3) so every hop is validated.
 
   The module implements the `VulnCheck.HTTP` behaviour itself; tests and
@@ -35,7 +37,8 @@ defmodule VulnCheck.HTTP do
   @default_timeout 15_000
   @default_connect_timeout 5_000
   @default_max_body 50 * 1024 * 1024
-  @transient_statuses [502, 503, 504]
+  @default_max_retry_delay_ms 10_000
+  @transient_statuses [429, 502, 503, 504]
   @max_redirects 3
 
   @doc "The `User-Agent` header value sent with every request."
@@ -46,8 +49,9 @@ defmodule VulnCheck.HTTP do
   Performs a GET request.
 
   Options: `:timeout`, `:connect_timeout`, `:max_body_bytes`, `:retries`
-  (default 2), `:retry_delay_ms` (default 300) and `:cacerts` (trusted DER
-  certificates, defaults to the operating system trust store).
+  (default 2), `:retry_delay_ms` (default 300), `:max_retry_delay_ms`
+  (default 10_000) and `:cacerts` (trusted DER certificates, defaults to the
+  operating system trust store).
   """
   @impl true
   @spec get(String.t(), [{String.t(), String.t()}], keyword()) ::
@@ -111,9 +115,10 @@ defmodule VulnCheck.HTTP do
       {:ok, %{status: status} = response} when status in [301, 302, 303, 307, 308] ->
         follow_redirect(url, response, headers, opts, redirects_left)
 
-      {:ok, %{status: status}} = result when status in @transient_statuses ->
+      {:ok, %{status: status, headers: response_headers}} = result
+      when status in @transient_statuses ->
         if retries_left > 0 do
-          backoff(attempt, opts)
+          retry_wait(status, response_headers, attempt, opts)
           do_get(url, headers, opts, retries_left - 1, attempt + 1, redirects_left)
         else
           result
@@ -284,11 +289,61 @@ defmodule VulnCheck.HTTP do
   defp transient?(:closed), do: true
   defp transient?(_), do: false
 
+  defp retry_wait(status, response_headers, attempt, opts) do
+    max_delay = Keyword.get(opts, :max_retry_delay_ms, @default_max_retry_delay_ms)
+
+    case retry_after_ms(status, response_headers) do
+      {:ok, wait_ms} ->
+        delay = min(wait_ms, max_delay)
+        if delay > 0, do: Process.sleep(delay)
+
+      :error ->
+        backoff(attempt, opts)
+    end
+  end
+
+  defp retry_after_ms(status, headers) when is_map(headers) do
+    case parse_retry_after(Map.get(headers, "retry-after")) do
+      {:ok, ms} ->
+        {:ok, ms}
+
+      :error when status == 429 ->
+        parse_ratelimit_reset(Map.get(headers, "x-ratelimit-reset"))
+
+      :error ->
+        :error
+    end
+  end
+
+  defp parse_retry_after(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {seconds, ""} when seconds >= 0 -> {:ok, seconds * 1_000}
+      _ -> :error
+    end
+  end
+
+  defp parse_retry_after(_), do: :error
+
+  defp parse_ratelimit_reset(value) when is_binary(value) do
+    case Integer.parse(String.trim(value)) do
+      {reset_unix, ""} when reset_unix > 0 ->
+        wait_ms = reset_unix * 1_000 - System.system_time(:millisecond)
+        if wait_ms > 0, do: {:ok, wait_ms}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp parse_ratelimit_reset(_), do: :error
+
   defp backoff(attempt, opts) do
     base = Keyword.get(opts, :retry_delay_ms, 300)
+    max_delay = Keyword.get(opts, :max_retry_delay_ms, @default_max_retry_delay_ms)
 
     if base > 0 do
-      Process.sleep(base * (attempt + 1) + :rand.uniform(max(base, 1)))
+      delay = min(base * (1 <<< attempt) + :rand.uniform(base), max_delay)
+      if delay > 0, do: Process.sleep(delay)
     end
   end
 

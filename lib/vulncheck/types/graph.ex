@@ -26,6 +26,7 @@ defmodule VulnCheck.Types.CallEdge do
     * `:supervisor_child` — a module started or referenced as a child/plug
     * `:dynamic_apply` — an `apply/3` site resolved to a concrete target
     * `:dynamic_candidate` — a possible target of an unresolved invocation
+    * `:protocol_dispatch` — a candidate implementation of an unresolved protocol dispatch
     * `:imports` — an over-approximated edge derived from the `:imports` table of
       a `.beam` without debug info
   """
@@ -40,6 +41,7 @@ defmodule VulnCheck.Types.CallEdge do
           | :supervisor_child
           | :dynamic_apply
           | :dynamic_candidate
+          | :protocol_dispatch
           | :imports
 
   @type t :: %__MODULE__{
@@ -52,7 +54,8 @@ defmodule VulnCheck.Types.CallEdge do
 
   @doc "Whether the edge can support a confirmed call chain."
   @spec proven?(t()) :: boolean()
-  def proven?(%__MODULE__{kind: kind}), do: kind not in [:imports, :dynamic_candidate]
+  def proven?(%__MODULE__{kind: kind}),
+    do: kind not in [:imports, :dynamic_candidate, :protocol_dispatch]
 end
 
 defmodule VulnCheck.Types.DynamicCall do
@@ -132,7 +135,13 @@ defmodule VulnCheck.Types.ModuleSummary do
   decoded with `:erlang.binary_to_term(bin, [:safe])`.
 
   `module_refs` lists module names that appear as literals inside a function
-  (children of supervisors, plugs passed as options, adapters, ...).
+  (used for dynamic-dispatch escapes, adapter detection and struct liveness).
+  `activation_refs` lists only module literals in true activation positions
+  (supervision child specs, process starters, plug/router routes, handler
+  switches) that justify proven `:supervisor_child` edges.
+  `typed_calls` records remote calls whose first argument has a statically
+  known Elixir type (struct or built-in type), used to resolve protocol
+  dispatch precisely.
   `init_literals` keeps the literal arguments of selected framework calls
   (for example `Plug.Parsers.init/1`) in the string-based literal encoding of
   `VulnCheck.Beam.AbstractWalker`.
@@ -154,8 +163,10 @@ defmodule VulnCheck.Types.ModuleSummary do
     edges: [],
     dynamic_dispatches: [],
     module_refs: [],
+    activation_refs: [],
     mfa_refs: [],
     init_literals: [],
+    typed_calls: [],
     imports: []
   ]
 
@@ -168,6 +179,13 @@ defmodule VulnCheck.Types.ModuleSummary do
           | binary()
           | number()
           | :dynamic
+
+  @type module_ref ::
+          {VulnCheck.Types.MFA.t(), String.t(), String.t() | nil, non_neg_integer() | nil}
+
+  @type typed_call ::
+          {VulnCheck.Types.MFA.t(), VulnCheck.Types.MFA.t(), [String.t()], boolean(),
+           String.t() | nil, non_neg_integer() | nil}
 
   @type t :: %__MODULE__{
           module: String.t(),
@@ -183,14 +201,14 @@ defmodule VulnCheck.Types.ModuleSummary do
           attributes: %{String.t() => term()},
           edges: [VulnCheck.Types.CallEdge.t()],
           dynamic_dispatches: [VulnCheck.Types.DynamicCall.t()],
-          module_refs: [
-            {VulnCheck.Types.MFA.t(), String.t(), String.t() | nil, non_neg_integer() | nil}
-          ],
+          module_refs: [module_ref()],
+          activation_refs: [module_ref()],
           mfa_refs: [VulnCheck.Types.CallEdge.t()],
           init_literals: [
             {VulnCheck.Types.MFA.t(), VulnCheck.Types.MFA.t(), [literal()], String.t() | nil,
              non_neg_integer() | nil}
           ],
+          typed_calls: [typed_call()],
           imports: [{String.t(), String.t(), non_neg_integer()}]
         }
 end

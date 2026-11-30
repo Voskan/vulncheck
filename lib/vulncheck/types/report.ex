@@ -28,6 +28,7 @@ defmodule VulnCheck.Types.TraceHop do
           | :supervisor_child
           | :dynamic_apply
           | :dynamic_candidate
+          | :protocol_dispatch
           | :imports
 
   @type t :: %__MODULE__{

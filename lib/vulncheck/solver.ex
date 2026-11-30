@@ -302,22 +302,34 @@ defmodule VulnCheck.Solver do
     |> Enum.filter(&(&1.reason == :unresolved_dynamic_dispatch and Finding.active?(&1)))
     |> Enum.filter(&(&1.trace != []))
     |> Enum.group_by(&dynamic_call_site(&1.trace))
-    |> Enum.sort_by(fn {%TraceHop{} = hop, _} -> {MFA.format(hop.mfa), hop.file, hop.line} end)
-    |> Enum.map(fn {%TraceHop{} = hop, group} ->
+    |> Enum.sort_by(fn {{kind, %TraceHop{} = hop}, _} ->
+      {kind, MFA.format(hop.mfa), hop.file, hop.line}
+    end)
+    |> Enum.map(fn {{kind, %TraceHop{} = hop}, group} ->
       packages = group |> Enum.map(& &1.package) |> Enum.uniq() |> Enum.sort()
       site = if hop.file, do: " (#{hop.file}:#{hop.line})", else: ""
 
-      "the dynamic call in #{MFA.format(hop.mfa)}#{site} cannot be resolved statically " <>
-        "and keeps #{length(group)} advisory(ies) of #{Enum.join(packages, ", ")} potentially reachable"
+      case kind do
+        :protocol_dispatch ->
+          "unresolved protocol dispatch through #{MFA.format(hop.mfa)}#{site} " <>
+            "keeps #{length(group)} advisory(ies) of #{Enum.join(packages, ", ")} potentially reachable"
+
+        _ ->
+          "the dynamic call in #{MFA.format(hop.mfa)}#{site} cannot be resolved statically " <>
+            "and keeps #{length(group)} advisory(ies) of #{Enum.join(packages, ", ")} potentially reachable"
+      end
     end)
   end
 
   defp dynamic_call_site(hops) do
     hops
     |> Enum.chunk_every(2, 1, :discard)
-    |> Enum.find_value(List.last(hops), fn
-      [caller, %TraceHop{kind: :dynamic_candidate}] -> caller
-      _ -> nil
+    |> Enum.find_value({:dynamic_candidate, List.last(hops)}, fn
+      [caller, %TraceHop{kind: kind}] when kind in [:dynamic_candidate, :protocol_dispatch] ->
+        {kind, caller}
+
+      _ ->
+        nil
     end)
   end
 
@@ -467,20 +479,52 @@ defmodule VulnCheck.Solver do
   defp routine_verdict({:proven, routine, hops}), do: proven(routine, hops)
 
   defp routine_verdict({:possible, routine, hops}) do
-    if Enum.any?(hops, &(&1.kind == :dynamic_candidate)) do
-      potentially(
-        :unresolved_dynamic_dispatch,
-        "#{MFA.format(routine)} is a possible target of an unresolved invocation",
-        routine,
-        hops
-      )
-    else
-      potentially(
-        :missing_beam_debug_info,
-        "#{MFA.format(routine)} is reachable only through modules without debug info",
-        routine,
-        hops
-      )
+    cond do
+      Enum.any?(hops, &(&1.kind == :protocol_dispatch)) ->
+        potentially(
+          :unresolved_dynamic_dispatch,
+          protocol_dispatch_detail(routine, hops),
+          routine,
+          hops
+        )
+
+      Enum.any?(hops, &(&1.kind == :dynamic_candidate)) ->
+        potentially(
+          :unresolved_dynamic_dispatch,
+          "#{MFA.format(routine)} is a possible target of an unresolved invocation",
+          routine,
+          hops
+        )
+
+      true ->
+        potentially(
+          :missing_beam_debug_info,
+          "#{MFA.format(routine)} is reachable only through modules without debug info",
+          routine,
+          hops
+        )
+    end
+  end
+
+  defp protocol_dispatch_detail(routine, hops) do
+    pair =
+      hops
+      |> Enum.chunk_every(2, 1, :discard)
+      |> Enum.find_value(fn
+        [%TraceHop{mfa: %MFA{} = proto}, %TraceHop{mfa: %MFA{} = impl, kind: :protocol_dispatch}] ->
+          {proto, impl}
+
+        _ ->
+          nil
+      end)
+
+    case pair do
+      {proto, impl} ->
+        "#{MFA.format(routine)} is a possible target of unresolved protocol dispatch " <>
+          "(#{MFA.format(proto)} -> #{MFA.format(impl)})"
+
+      nil ->
+        "#{MFA.format(routine)} is a possible target of unresolved protocol dispatch"
     end
   end
 

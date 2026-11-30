@@ -65,6 +65,46 @@ defmodule VulnCheck.Beam.CallGraph do
     }
   end
 
+  @doc """
+  Removes directed `{from, to}` edges listed in `pairs_to_remove`.
+  """
+  @spec remove_edges(t(), MapSet.t({MFA.t(), MFA.t()})) :: t()
+  def remove_edges(%__MODULE__{} = graph, %MapSet{} = pairs_to_remove) do
+    if MapSet.size(pairs_to_remove) == 0 do
+      graph
+    else
+      pairs = Map.drop(graph.pairs, MapSet.to_list(pairs_to_remove))
+      froms = MapSet.new(pairs_to_remove, &elem(&1, 0))
+      tos = MapSet.new(pairs_to_remove, &elem(&1, 1))
+
+      out_edges =
+        Enum.reduce(froms, graph.out_edges, fn from, acc ->
+          case Map.fetch(acc, from) do
+            {:ok, list} ->
+              filtered = Enum.reject(list, &MapSet.member?(pairs_to_remove, {&1.from, &1.to}))
+              if filtered == [], do: Map.delete(acc, from), else: Map.put(acc, from, filtered)
+
+            :error ->
+              acc
+          end
+        end)
+
+      in_edges =
+        Enum.reduce(tos, graph.in_edges, fn to, acc ->
+          case Map.fetch(acc, to) do
+            {:ok, list} ->
+              filtered = Enum.reject(list, &MapSet.member?(pairs_to_remove, {&1.from, &1.to}))
+              if filtered == [], do: Map.delete(acc, to), else: Map.put(acc, to, filtered)
+
+            :error ->
+              acc
+          end
+        end)
+
+      %{graph | pairs: pairs, out_edges: out_edges, in_edges: in_edges}
+    end
+  end
+
   defp append(index, groups, pairs) do
     Enum.reduce(groups, index, fn {key, list}, acc ->
       edges =
